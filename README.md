@@ -109,17 +109,22 @@ at Poisson seeds over the coverage field, thresholds the layer, and accumulates
 the signed deviation. The pipeline is:
 
 - scene-linear `p = 1 - Y` (or luminance in Mono);
-- seed probability `s = 1 - (1-p)^(1/A)` for the rasterized polygon area `A`;
-- one polygon size/shape per layer, many seeds per layer;
+- per-pixel seed probability from the polygon footprint area `A`, interpolating
+  the pixel-aligned Bernoulli kernel and the continuous Poisson germ;
+- one polygon size/shape per layer, many seeds per layer, jittered within the
+  source pixel;
+- grains are clipped at strong tone edges so a footprint cannot bias one side
+  of an edge;
 - `p - coverage` accumulated over the layer stack;
-- a 3×3 Gaussian PSF;
-- a mean-preserving display LUT that corrects the sRGB skew of the binomial
-  coverage distribution.
+- an edge-aware 3×3 PSF and a low-pass subtraction that removes the local mean
+  bias while preserving the grain;
+- no display LUT: the accumulated field is already mean-matched.
 
 Color shares a fraction `rho` of seeds across channels; Mono applies the field
-to luminance. Defaults: **6 px, 20 physical layers, Color, rho 0.7, chroma 0.4**.
-The `Layers` slider is 4–40 for Tier 2. Tier-1 preview uses 120 effective layers
-by default.
+to luminance. Defaults: **2 px, 30 physical layers, Color, rho 0.7, chroma 0.4**.
+The `Layers` slider is 4–40 for Tier 2. Tier-1 preview uses 6 px and 120
+effective layers by default, so the two tiers have separate grain-size
+defaults.
 
 ### Tier 1 (Preview)
 
@@ -142,9 +147,10 @@ reconstruction of a specific film stock.
 
 Tier 2 requires WebGL2 with half-float render targets (iOS Safari 15+). It
 renders the grain field at up to 2048 px and samples it at the working
-resolution; very large Originals use an upsampled field, so use 2048 or 3072 px
-for speed. Tier 2 is slower than Preview and is debounced behind a rendering
-overlay. The full CPU prototype remains in `work/grain-physics/`.
+resolution. The smallest footprint is 2 field pixels, so on very large
+Originals the grain is coarser than the UI value; use 2048 or 3072 px when you
+need the exact 2 px scale. Tier 2 is slower than Preview and is debounced behind
+a rendering overlay. The full CPU prototype remains in `work/grain-physics/`.
 
 ## Run locally
 
@@ -204,19 +210,19 @@ errors or page errors; service worker active; JPEG download produced. The
 screenshots and test report are kept in the research workspace
 (`work/grain-web-test/`), not shipped in the deploy folder.
 
-Tier 2 at the default (6 px, 20 layers, Color, rho 0.7, chroma 0.4, 100%) on
+Tier 2 at the default (2 px, 30 layers, Color, rho 0.7, chroma 0.4, 100%) on
 the luma-134 flat and tone bands:
 
 | Check | Rendered |
 | --- | ---: |
-| Flat std at luma 134 | 17.38 |
+| Flat std at luma 134 | 8.75 |
 | Black band std | 0 |
-| Midtone band std | 17.03 |
-| Light band std | 10.45 |
+| Midtone band std | 8.75 |
+| Light band std | 5.67 |
 | White band std | 0 |
-| Mean shift at flat / mid / light | −2.12 / −1.61 / +1.07 code |
+| Mean shift at flat / mid / light | −0.42 / −0.39 / −0.10 code |
 
-Tier 1 preview at 120 effective layers:
+Tier 1 preview at 6 px and 120 effective layers:
 
 | Check | Rendered |
 | --- | ---: |
@@ -224,11 +230,11 @@ Tier 1 preview at 120 effective layers:
 | Black / mid / light / white | 0 / 7.35 / 4.06 / 0 |
 | Mean shift at luma 134 | −0.31 code |
 
-Tier 2 is much stronger at its 20-physical-layer default than the 120-layer
-Tier-1 preview; lower `Amount` or `Layers` if you want the calibrated subtle
-look. The midtone peak and black/white suppression match the layered coverage
-model in both tiers. The physics tests also exercise the model selector, tier
-switch, tray labels, Color/Mono switch, and `More` controls.
+The Tier-2 default now matches the measured X-T4 amplitude (Large/Strong is
+8.22 code) rather than the earlier 20-layer, 6 px build. The midtone peak and
+black/white suppression match the layered coverage model in both tiers. The
+physics tests also exercise the model selector, tier switch, tray labels,
+Color/Mono switch, and `More` controls.
 
 ## Files
 
@@ -281,10 +287,10 @@ Settings stay in `localStorage`; the app shell is cached for offline use.
   The Large kernel is a 3-tap approximation; the camera has a small negative
   autocorrelation tail at lags 4–5, likely JPEG.
 - The physics model has two tiers. **Tier 2** places discrete polygonal
-  grains, thresholds layers, accumulates coverage, applies a PSF, and uses a
-  mean-preserving display LUT; it is capped at 2048 px and is slower. **Tier 1**
-  is the fast statistical approximation. Neither models per-layer light
-  depletion, coupler/DIR chemistry, adjacency effects, or a specific film
-  stock. The 20-layer Tier-2 default is stronger than the calibrated 120-layer
-  Tier-1 look; use `Amount` or `Layers` to adjust.
+  grains, clips them at tone edges, thresholds layers, accumulates coverage,
+  applies a bilateral PSF and a local-mean correction; it is capped at 2048 px
+  and is slower. **Tier 1** is the fast statistical approximation. Neither
+  models per-layer light depletion, coupler/DIR chemistry, adjacency effects,
+  or a specific film stock. Tier 2 defaults to 2 px / 30 layers; Tier 1 to
+  6 px / 120 effective layers.
 - `Amount` is a creative multiplier, not an ISO or film-simulation simulation.

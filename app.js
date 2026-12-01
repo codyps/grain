@@ -32,7 +32,7 @@
   };
 
   const DEFAULTS = {
-    version: 2,
+    version: 3,
     model: 'xt4',
     size: 'large',
     strength: 'strong',
@@ -43,8 +43,9 @@
     maxEdge: 0,
     format: 'jpeg',
     physicsGrain: 6,
+    physicsGrain2: 2,
     physicsLayers: 120,
-    physicsLayers2: 20,
+    physicsLayers2: 30,
     physicsTier: 2,
     physicsColor: 'color',
     physicsRho: 0.7,
@@ -165,6 +166,7 @@
       if (raw.film === 'color' || raw.film === 'acros') s.film = raw.film;
       if (raw.physicsColor === 'color' || raw.physicsColor === 'mono') s.physicsColor = raw.physicsColor;
       if (Number.isFinite(raw.physicsGrain)) s.physicsGrain = Math.max(2, Math.min(16, Math.round(raw.physicsGrain)));
+      if (Number.isFinite(raw.physicsGrain2)) s.physicsGrain2 = Math.max(2, Math.min(16, Math.round(raw.physicsGrain2)));
       if (Number.isFinite(raw.physicsLayers)) s.physicsLayers = Math.max(4, Math.min(160, Math.round(raw.physicsLayers)));
       if (Number.isFinite(raw.physicsLayers2)) s.physicsLayers2 = Math.max(4, Math.min(40, Math.round(raw.physicsLayers2)));
       if (raw.physicsTier === 1 || raw.physicsTier === 2) s.physicsTier = raw.physicsTier;
@@ -177,7 +179,10 @@
       if ([0, 2048, 3072, 4096].includes(raw.maxEdge)) s.maxEdge = raw.maxEdge;
       if (raw.format === 'jpeg' || raw.format === 'png') s.format = raw.format;
       if ((!raw.version || raw.version < 2) && raw.maxEdge === 4096) s.maxEdge = 0;
-      s.version = 2;
+      if (!raw.version || raw.version < 3) {
+        if (raw.physicsLayers2 === 20) s.physicsLayers2 = 30;
+      }
+      s.version = 3;
     } catch (_) { /* ignore corrupt storage */ }
     return s;
   }
@@ -235,7 +240,8 @@
   function modelLabel() {
     if (state.model === 'physics') {
       const layers = state.physicsTier === 2 ? state.physicsLayers2 : state.physicsLayers;
-      return `Tier ${state.physicsTier} · Grain ${state.physicsGrain}px · ${layers} layers · ` +
+      const grain = state.physicsTier === 2 ? state.physicsGrain2 : state.physicsGrain;
+      return `Tier ${state.physicsTier} · Grain ${grain}px · ${layers} layers · ` +
         `${state.physicsColor === 'mono' ? 'Mono' : 'Color'} · ${state.amount}%`;
     }
     const size = state.size === 'small' ? 'Small' : 'Large';
@@ -887,7 +893,7 @@
                 model: 'physics',
                 tier: 2,
                 seed: state.seed,
-                grainPx: state.physicsGrain,
+                grainPx: state.physicsGrain2,
                 layers: state.physicsLayers2,
                 mono: state.physicsColor === 'mono',
                 rho: state.physicsRho,
@@ -1573,6 +1579,7 @@
     const physics = state.model === 'physics';
     const tier2 = physics && state.physicsTier === 2;
     const activeLayers = tier2 ? state.physicsLayers2 : state.physicsLayers;
+    const activeGrain = tier2 ? state.physicsGrain2 : state.physicsGrain;
     document.querySelectorAll('.xt4-only').forEach((el) => { el.hidden = physics; });
     document.querySelectorAll('.physics-only').forEach((el) => { el.hidden = !physics; });
 
@@ -1583,7 +1590,7 @@
     els.strengthLabel.textContent = physics ? 'Layers' : 'Strength';
     els.filmLabel.textContent = physics ? 'Mode' : 'Film';
     els.sizeValue.textContent = physics
-      ? `${state.physicsGrain} px`
+      ? `${activeGrain} px`
       : (state.size === 'small' ? 'Small' : 'Large');
     els.strengthValue.textContent = physics
       ? String(activeLayers)
@@ -1599,8 +1606,8 @@
     els.tierHint.textContent = state.physicsTier === 2
       ? 'Tier 2 paints discrete polygonal grains layer by layer (slower); Preview uses the fast statistical field.'
       : 'Tier 1 uses the fast statistical layered-coverage field; Discrete places polygonal grains.';
-    els.physicsGrain.value = String(state.physicsGrain);
-    els.physicsGrainOut.textContent = `${state.physicsGrain} px`;
+    els.physicsGrain.value = String(activeGrain);
+    els.physicsGrainOut.textContent = `${activeGrain} px`;
     els.physicsLayers.min = tier2 ? '4' : '4';
     els.physicsLayers.max = tier2 ? '40' : '160';
     els.physicsLayers.step = tier2 ? '2' : '4';
@@ -1844,8 +1851,10 @@
     });
 
     els.physicsGrain.addEventListener('input', () => {
-      state.physicsGrain = Math.max(2, Math.min(16, Number(els.physicsGrain.value) || 6));
-      els.physicsGrainOut.textContent = `${state.physicsGrain} px`;
+      const value = Math.max(2, Math.min(16, Number(els.physicsGrain.value) || 6));
+      if (state.physicsTier === 2) state.physicsGrain2 = value;
+      else state.physicsGrain = value;
+      els.physicsGrainOut.textContent = `${value} px`;
       saveSettings();
       syncUI();
       scheduleRender();
@@ -2022,7 +2031,7 @@
       const blob = await new Promise((resolve) => renderer.canvas.toBlob(resolve, type, 0.95));
       if (!blob) throw new Error('encode');
       const tag = state.model === 'physics'
-        ? `physics-t${state.physicsTier}-${state.physicsGrain}px-${state.physicsTier === 2 ? state.physicsLayers2 : state.physicsLayers}l`
+        ? `physics-t${state.physicsTier}-${state.physicsTier === 2 ? state.physicsGrain2 : state.physicsGrain}px-${state.physicsTier === 2 ? state.physicsLayers2 : state.physicsLayers}l`
         : `${state.size}-${state.strength}`;
       const name = `grain-${tag}-${Date.now()}.${ext}`;
       const file = new File([blob], name, { type });

@@ -20,14 +20,17 @@
   const POINT_VERT = `
     attribute vec2 a_pos;
     attribute vec3 a_color;
+    attribute float a_p;
     uniform vec2 u_texSize;
     uniform float u_pointSize;
     varying vec3 v_color;
+    varying float v_p;
     void main() {
       vec2 p = a_pos / u_texSize * 2.0 - 1.0;
       gl_Position = vec4(p, 0.0, 1.0);
       gl_PointSize = u_pointSize;
       v_color = a_color;
+      v_p = a_p;
     }
   `;
 
@@ -35,7 +38,10 @@
     precision highp float;
     uniform float u_vertices;
     uniform float u_rotation;
+    uniform sampler2D u_p;
+    uniform vec2 u_texSize;
     varying vec3 v_color;
+    varying float v_p;
     void main() {
       vec2 q = gl_PointCoord * 2.0 - 1.0;
       float r = length(q);
@@ -44,6 +50,11 @@
       float env = cos(3.141592653589793 / n) /
         cos((2.0 * asin(cos(n * (theta + u_rotation))) + 3.141592653589793) / (2.0 * n));
       if (r > env) discard;
+      // Clip each grain at strong tone edges. Without this, a grain footprint
+      // straddling an edge biases one side and reads as edge enhancement.
+      vec3 pLocal = texture2D(u_p, gl_FragCoord.xy / u_texSize).rgb;
+      float local = dot(v_color, pLocal) / max(dot(v_color, v_color), 1e-4);
+      if (abs(local - v_p) > 0.12) discard;
       gl_FragColor = vec4(v_color, 1.0);
     }
   `;
@@ -80,8 +91,11 @@
       vec3 p = texture2D(u_p, v_uv).rgb;
       vec3 layer = texture2D(u_layer, v_uv).rgb;
       vec3 cov = step(vec3(0.5), layer);
-      vec3 extreme = clamp(step(vec3(0.97), p) + step(p, vec3(0.03)), 0.0, 1.0);
-      cov = mix(cov, p, extreme);
+      // Saturated black is fully covered and saturated white is empty.
+      // Handling those limits deterministically avoids seeds from a black
+      // region spilling a dark fringe across a high-contrast edge.
+      cov = mix(cov, vec3(1.0), step(vec3(0.999), p));
+      cov = mix(cov, vec3(0.0), step(p, vec3(0.001)));
       vec3 dev = p - cov;
       vec3 prev = texture2D(u_prev, v_uv).rgb;
       gl_FragColor = vec4(prev + dev * u_invN, 1.0);
@@ -91,19 +105,45 @@
   const PSF_FRAG = `
     precision highp float;
     uniform sampler2D u_src;
+    uniform sampler2D u_p;
     uniform vec2 u_texSize;
     varying vec2 v_uv;
 
     void main() {
+      vec3 p0 = texture2D(u_p, v_uv).rgb;
       vec3 sum = vec3(0.0);
+      float wsum = 0.0;
       for (int y = -1; y <= 1; y++) {
         for (int x = -1; x <= 1; x++) {
-          float w = (x == 0 && y == 0) ? 0.337 :
-                    ((x == 0 || y == 0) ? 0.122 : 0.044);
-          sum += texture2D(u_src, v_uv + vec2(float(x), float(y)) / u_texSize).rgb * w;
+          float base = (x == 0 && y == 0) ? 0.337 :
+                       ((x == 0 || y == 0) ? 0.122 : 0.044);
+          vec2 uv = v_uv + vec2(float(x), float(y)) / u_texSize;
+          vec3 pS = texture2D(u_p, uv).rgb;
+          float diff = max(abs(pS.r - p0.r), max(abs(pS.g - p0.g), abs(pS.b - p0.b)));
+          float w = base * step(diff, 0.12);
+          sum += texture2D(u_src, uv).rgb * w;
+          wsum += w;
         }
       }
-      gl_FragColor = vec4(sum, 1.0);
+      gl_FragColor = vec4(sum / max(wsum, 1e-4), 1.0);
+    }
+  `;
+
+  const BLUR_FRAG = `
+    precision highp float;
+    uniform sampler2D u_src;
+    uniform vec2 u_dir;
+    varying vec2 v_uv;
+
+    void main() {
+      vec3 sum = vec3(0.0);
+      float wsum = 0.0;
+      for (int i = -4; i <= 4; i++) {
+        float w = 1.0;
+        sum += texture2D(u_src, v_uv + u_dir * float(i)).rgb * w;
+        wsum += w;
+      }
+      gl_FragColor = vec4(sum / wsum, 1.0);
     }
   `;
 
@@ -111,7 +151,7 @@
     precision highp float;
     uniform sampler2D u_image;
     uniform sampler2D u_dev;
-    uniform sampler2D u_lut;
+    uniform sampler2D u_blur;
     uniform float u_amount;
     uniform float u_mono;
     uniform float u_chroma;
@@ -129,17 +169,12 @@
       return mix(hi, lo, 1.0 - step(vec3(0.0031308), c));
     }
 
-    float lutCorrection(float p) {
-      return texture2D(u_lut, vec2((p * 255.0 + 0.5) / 256.0, 0.5)).r;
-    }
-
     void main() {
       vec3 c = texture2D(u_image, v_uv).rgb;
       vec3 lin = srgbToLinear(clamp(c, 0.0, 1.0));
-      vec3 p = u_mono > 0.5
-        ? vec3(1.0 - dot(lin, vec3(0.2126, 0.7152, 0.0722)))
-        : 1.0 - lin;
-      vec3 dev = texture2D(u_dev, v_uv).rgb * u_amount;
+      // Remove the low-frequency bias around strong tone edges while
+      // preserving the grain. The local mean of the deviation should be zero.
+      vec3 dev = (texture2D(u_dev, v_uv).rgb - texture2D(u_blur, v_uv).rgb) * u_amount;
 
       if (u_mono > 0.5) {
         float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
@@ -150,14 +185,7 @@
         lin += dev;
       }
 
-      vec3 outS = linearToSrgb(clamp(lin, 0.0, 1.0));
-      float corrScale = 0.05 * u_amount * u_amount;
-      if (u_mono > 0.5) {
-        outS += vec3(lutCorrection(p.r) * corrScale);
-      } else {
-        outS += vec3(lutCorrection(p.r), lutCorrection(p.g), lutCorrection(p.b)) * corrScale;
-      }
-      gl_FragColor = vec4(clamp(outS, 0.0, 1.0), 1.0);
+      gl_FragColor = vec4(linearToSrgb(clamp(lin, 0.0, 1.0)), 1.0);
     }
   `;
 
@@ -250,10 +278,11 @@
       this.pProgram = this.makeProgram(QUAD_VERT, P_FRAG);
       this.accumProgram = this.makeProgram(QUAD_VERT, ACCUM_FRAG);
       this.psfProgram = this.makeProgram(QUAD_VERT, PSF_FRAG);
+      this.blurProgram = this.makeProgram(QUAD_VERT, BLUR_FRAG);
       this.compProgram = this.makeProgram(QUAD_VERT, COMP_FRAG);
       this.pointProgram = this.makeProgram(POINT_VERT, POINT_FRAG);
       if (!this.pProgram || !this.accumProgram || !this.psfProgram ||
-          !this.compProgram || !this.pointProgram) {
+          !this.blurProgram || !this.compProgram || !this.pointProgram) {
         return;
       }
 
@@ -269,12 +298,17 @@
       };
       this.psfU = {
         src: gl.getUniformLocation(this.psfProgram, 'u_src'),
+        p: gl.getUniformLocation(this.psfProgram, 'u_p'),
         texSize: gl.getUniformLocation(this.psfProgram, 'u_texSize'),
+      };
+      this.blurU = {
+        src: gl.getUniformLocation(this.blurProgram, 'u_src'),
+        dir: gl.getUniformLocation(this.blurProgram, 'u_dir'),
       };
       this.compU = {
         image: gl.getUniformLocation(this.compProgram, 'u_image'),
         dev: gl.getUniformLocation(this.compProgram, 'u_dev'),
-        lut: gl.getUniformLocation(this.compProgram, 'u_lut'),
+        blur: gl.getUniformLocation(this.compProgram, 'u_blur'),
         amount: gl.getUniformLocation(this.compProgram, 'u_amount'),
         mono: gl.getUniformLocation(this.compProgram, 'u_mono'),
         chroma: gl.getUniformLocation(this.compProgram, 'u_chroma'),
@@ -284,10 +318,12 @@
         pointSize: gl.getUniformLocation(this.pointProgram, 'u_pointSize'),
         vertices: gl.getUniformLocation(this.pointProgram, 'u_vertices'),
         rotation: gl.getUniformLocation(this.pointProgram, 'u_rotation'),
+        p: gl.getUniformLocation(this.pointProgram, 'u_p'),
       };
       this.pointA = {
         pos: gl.getAttribLocation(this.pointProgram, 'a_pos'),
         color: gl.getAttribLocation(this.pointProgram, 'a_color'),
+        p: gl.getAttribLocation(this.pointProgram, 'a_p'),
       };
 
       const quad = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
@@ -298,8 +334,6 @@
 
       const range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE);
       this.maxPointSize = range && range.length ? range[1] : 64;
-      this.lutTex = null;
-      this.lutLayers = 0;
       this.ok = true;
     }
 
@@ -424,45 +458,39 @@
     }
 
     makeKernel(meanPx, rng) {
-      let size = Math.exp(Math.log(Math.max(meanPx, 1)) + 0.3 * gaussian(rng));
-      size = clamp(size, 3, Math.max(3, meanPx * 3));
-      size = Math.round(size);
-      if (size % 2 === 0) size += 1;
+      let size = Math.exp(Math.log(Math.max(meanPx, 0.5)) + 0.3 * gaussian(rng));
+      size = clamp(size, 1, Math.max(1, meanPx * 3));
+      size = Math.max(Math.min(2, this.maxPointSize), Math.round(size));
       size = Math.min(size, this.maxPointSize);
       const vertices = Math.round(clamp(6 + 1.5 * gaussian(rng), 3, 10));
       const rotation = rng() * Math.PI * 2;
 
-      // The Python prototype uses the rasterized kernel count, not the
-      // continuous polygon area. Match the point-sprite footprint here.
-      let area = 0;
-      for (let y = 0; y < size; y++) {
-        for (let x = 0; x < size; x++) {
-          const qx = (2 * (x + 0.5)) / size - 1;
-          const qy = (2 * (y + 0.5)) / size - 1;
-          const r = Math.hypot(qx, qy);
-          const theta = Math.atan2(qy, qx);
-          const n = Math.max(3, vertices);
-          const env = Math.cos(Math.PI / n) /
-            Math.cos((2 * Math.asin(Math.cos(n * (theta + rotation))) + Math.PI) / (2 * n));
-          if (r <= env + 1e-6) area++;
-        }
-      }
+      // Use the continuous polygon area. The GPU rasterizes a point sprite
+      // at random subpixel positions, so a 1 px sprite covers only ~0.63 px
+      // on average; larger sprites match the continuous area closely.
+      const radius = size / 2;
+      const continuous = 0.5 * vertices * radius * radius *
+        Math.sin((2 * Math.PI) / vertices);
+      const area = size === 1 ? 0.626 : continuous;
 
-      return { size, vertices, rotation, area: Math.max(1, area * 1.025) };
+      return { size, vertices, rotation, area };
     }
 
     seedProbability(p, area) {
+      // Interpolate between the pixel-aligned Bernoulli kernel and the
+      // continuous Poisson germ. The browser's point sprites are jittered
+      // within a pixel, so the effective process sits between the two; the
+      // weight is fitted to the measured flat-field mean error.
+      const a = Math.max(area, 0.5);
       const q = clamp(p, 0.0001, 0.9999);
-      return 1 - Math.pow(1 - q, 1 / Math.max(area, 0.5));
+      const bernoulli = 1 - Math.pow(1 - q, 1 / a);
+      const poisson = -Math.log(1 - q) / a;
+      const w = 0.28 / (1 + a / 6);
+      return clamp(bernoulli + w * (poisson - bernoulli), 0, 1);
     }
 
-    countExpected(expected, rng) {
-      const base = Math.floor(expected);
-      return base + (rng() < expected - base ? 1 : 0);
-    }
-
-    addPoint(points, index, x, y, r, g, b) {
-      if (index + 5 > points.length) {
+    addPoint(points, index, x, y, r, g, b, p) {
+      if (index + 6 > points.length) {
         const bigger = new Float32Array(points.length * 2);
         bigger.set(points);
         points = bigger;
@@ -472,13 +500,14 @@
       points[index++] = r;
       points[index++] = g;
       points[index++] = b;
+      points[index++] = p;
       return { points, index };
     }
 
     buildLayers(w, h, layers, rho, seed, grainPx) {
       const gl = this.gl;
       const mono = this.mono;
-      const meanPx = Math.max(1, (grainPx * w) / this.canvas.width);
+      const meanPx = Math.max(0.5, (grainPx * w) / this.canvas.width);
 
       // Clear both accumulation targets.
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.tgt.accumA.fbo);
@@ -507,68 +536,94 @@
             const o = (ty * this.tileW + tx) * 3;
             if (mono) {
               const p = this.tileMean[o];
-              if (p > 0.03 && p < 0.97) {
+              if (p > 0.001 && p < 0.999) {
                 total += area * this.seedProbability(p, kernel.area);
               }
             } else {
               const pR = this.tileMean[o];
               const pG = this.tileMean[o + 1];
               const pB = this.tileMean[o + 2];
-              const sR = this.seedProbability(pR, kernel.area);
-              const sG = this.seedProbability(pG, kernel.area);
-              const sB = this.seedProbability(pB, kernel.area);
-              const sCommon = rho * Math.min(sR, sG, sB);
-              const inv = sCommon < 1 ? 1 / (1 - sCommon) : 0;
-              total += area * (sCommon +
-                Math.max(0, (sR - sCommon) * inv) +
-                Math.max(0, (sG - sCommon) * inv) +
-                Math.max(0, (sB - sCommon) * inv));
+              if ((pR < 0.999 || pG < 0.999 || pB < 0.999) &&
+                  (pR > 0.001 || pG > 0.001 || pB > 0.001)) {
+                const sR = this.seedProbability(pR, kernel.area);
+                const sG = this.seedProbability(pG, kernel.area);
+                const sB = this.seedProbability(pB, kernel.area);
+                const sCommon = rho * Math.min(sR, sG, sB);
+                const inv = sCommon < 1 ? 1 / (1 - sCommon) : 0;
+                total += area * (sCommon +
+                  Math.max(0, (sR - sCommon) * inv) +
+                  Math.max(0, (sG - sCommon) * inv) +
+                  Math.max(0, (sB - sCommon) * inv));
+              }
             }
           }
         }
 
-        let points = new Float32Array(Math.ceil(total * 1.15 + 1024) * 5);
+        let points = new Float32Array(Math.ceil(total * 1.5 + 4096) * 6);
         let index = 0;
 
+        // Per-pixel Bernoulli seeding. This is the direct browser analogue of
+        // the Python layer: each pixel is a potential grain centre with
+        // probability s(p), and the point sprite supplies the polygon
+        // footprint. A tile mean or a uniform seed count biases high-contrast
+        // edges and flat tones.
+        const sLut = new Float32Array(256);
+        for (let i = 1; i < 255; i++) {
+          sLut[i] = this.seedProbability(i / 255, kernel.area);
+        }
         for (let ty = 0; ty < this.tileH; ty++) {
           const y0 = ty * TILE;
           const th = Math.min(TILE, h - y0);
           for (let tx = 0; tx < this.tileW; tx++) {
             const tw = Math.min(TILE, w - tx * TILE);
-            const area = tw * th;
-            const o = (ty * this.tileW + tx) * 3;
-            const add = (count, r, g, b) => {
-              for (let k = 0; k < count; k++) {
-                const x = tx * TILE + rng() * tw;
-                const y = ty * TILE + rng() * th;
-                const res = this.addPoint(points, index, x, y, r, g, b);
-                points = res.points;
-                index = res.index;
+            for (let y = y0; y < y0 + th; y++) {
+              let pi = (y * w + tx * TILE) * 4;
+              for (let x = tx * TILE; x < tx * TILE + tw; x++, pi += 4) {
+                if (mono) {
+                  const p = this.pData[pi];
+                  if (p > 0 && p < 255 && rng() < sLut[p]) {
+                    const res = this.addPoint(points, index, x + rng(), y + rng(), 1, 1, 1, p / 255);
+                    points = res.points;
+                    index = res.index;
+                  }
+                } else {
+                  const pR = this.pData[pi];
+                  const pG = this.pData[pi + 1];
+                  const pB = this.pData[pi + 2];
+                  if ((pR >= 255 && pG >= 255 && pB >= 255) ||
+                      (pR <= 0 && pG <= 0 && pB <= 0)) {
+                    continue;
+                  }
+                  const sR = sLut[pR];
+                  const sG = sLut[pG];
+                  const sB = sLut[pB];
+                  const sCommon = rho * Math.min(sR, sG, sB);
+                  if (rng() < sCommon) {
+                    const res = this.addPoint(points, index, x + rng(), y + rng(), 1, 1, 1,
+                      (pR + pG + pB) / 765);
+                    points = res.points;
+                    index = res.index;
+                  }
+                  if (sCommon < 1) {
+                    const inv = 1 / (1 - sCommon);
+                    if (rng() < Math.max(0, (sR - sCommon) * inv)) {
+                      const res = this.addPoint(points, index, x + rng(), y + rng(), 1, 0, 0, pR / 255);
+                      points = res.points;
+                      index = res.index;
+                    }
+                    if (rng() < Math.max(0, (sG - sCommon) * inv)) {
+                      const res = this.addPoint(points, index, x + rng(), y + rng(), 0, 1, 0, pG / 255);
+                      points = res.points;
+                      index = res.index;
+                    }
+                    if (rng() < Math.max(0, (sB - sCommon) * inv)) {
+                      const res = this.addPoint(points, index, x + rng(), y + rng(), 0, 0, 1, pB / 255);
+                      points = res.points;
+                      index = res.index;
+                    }
+                  }
+                }
               }
-            };
-
-            if (mono) {
-              const p = this.tileMean[o];
-              if (p > 0.03 && p < 0.97) {
-                const s = this.seedProbability(p, kernel.area);
-                add(this.countExpected(area * s, rng), 1, 1, 1);
-              }
-            } else {
-              const pR = this.tileMean[o];
-              const pG = this.tileMean[o + 1];
-              const pB = this.tileMean[o + 2];
-              const sR = this.seedProbability(pR, kernel.area);
-              const sG = this.seedProbability(pG, kernel.area);
-              const sB = this.seedProbability(pB, kernel.area);
-              const sCommon = rho * Math.min(sR, sG, sB);
-              const inv = sCommon < 1 ? 1 / (1 - sCommon) : 0;
-              const iR = Math.max(0, (sR - sCommon) * inv);
-              const iG = Math.max(0, (sG - sCommon) * inv);
-              const iB = Math.max(0, (sB - sCommon) * inv);
-              add(this.countExpected(area * sCommon, rng), 1, 1, 1);
-              add(this.countExpected(area * iR, rng), 1, 0, 0);
-              add(this.countExpected(area * iG, rng), 0, 1, 0);
-              add(this.countExpected(area * iB, rng), 0, 0, 1);
             }
           }
         }
@@ -583,16 +638,21 @@
           gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuffer);
           gl.bufferData(gl.ARRAY_BUFFER, points.subarray(0, index), gl.DYNAMIC_DRAW);
           gl.enableVertexAttribArray(this.pointA.pos);
-          gl.vertexAttribPointer(this.pointA.pos, 2, gl.FLOAT, false, 20, 0);
+          gl.vertexAttribPointer(this.pointA.pos, 2, gl.FLOAT, false, 24, 0);
           gl.enableVertexAttribArray(this.pointA.color);
-          gl.vertexAttribPointer(this.pointA.color, 3, gl.FLOAT, false, 20, 8);
+          gl.vertexAttribPointer(this.pointA.color, 3, gl.FLOAT, false, 24, 8);
+          gl.enableVertexAttribArray(this.pointA.p);
+          gl.vertexAttribPointer(this.pointA.p, 1, gl.FLOAT, false, 24, 20);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, this.tgt.p.tex);
+          gl.uniform1i(this.pointU.p, 0);
           gl.uniform2f(this.pointU.texSize, w, h);
           gl.uniform1f(this.pointU.pointSize, kernel.size);
           gl.uniform1f(this.pointU.vertices, kernel.vertices);
           gl.uniform1f(this.pointU.rotation, kernel.rotation);
           gl.enable(gl.BLEND);
           gl.blendFunc(gl.ONE, gl.ONE);
-          gl.drawArrays(gl.POINTS, 0, index / 5);
+          gl.drawArrays(gl.POINTS, 0, index / 6);
           gl.disable(gl.BLEND);
         }
 
@@ -625,49 +685,31 @@
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, prev.tex);
       gl.uniform1i(this.psfU.src, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.tgt.p.tex);
+      gl.uniform1i(this.psfU.p, 1);
       gl.uniform2f(this.psfU.texSize, w, h);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      // Low-pass the deviation so the composite can subtract its local mean.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.tgt.accumA.fbo);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.blurProgram);
+      this.bindQuad(this.blurProgram);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.tgt.psf.tex);
+      gl.uniform1i(this.blurU.src, 0);
+      gl.uniform2f(this.blurU.dir, 1 / w, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.tgt.accumB.fbo);
+      gl.viewport(0, 0, w, h);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.tgt.accumA.tex);
+      gl.uniform2f(this.blurU.dir, 0, 1 / h);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    }
-
-    srgbEncode(x) {
-      const c = clamp(x, 0, 1);
-      return c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
-    }
-
-    buildLut(layers) {
-      const gl = this.gl;
-      const data = new Uint8Array(256 * 4);
-      for (let i = 0; i < 256; i++) {
-        const p = i / 255;
-        const base = this.srgbEncode(1 - p);
-        let expected = 0;
-        if (p <= 0) {
-          expected = 1;
-        } else if (p >= 1) {
-          expected = 0;
-        } else {
-          let prob = Math.pow(1 - p, layers);
-          for (let k = 0; k <= layers; k++) {
-            expected += prob * this.srgbEncode(1 - k / layers);
-            prob *= ((layers - k) / (k + 1)) * (p / (1 - p));
-          }
-        }
-        const corr = clamp(base - expected, 0, 0.05);
-        const v = Math.round((corr / 0.05) * 255);
-        data[i * 4] = v;
-        data[i * 4 + 1] = v;
-        data[i * 4 + 2] = v;
-        data[i * 4 + 3] = 255;
-      }
-      if (!this.lutTex) this.lutTex = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
-      this.lutLayers = layers;
     }
 
     composite(amount, chroma, mono) {
@@ -683,8 +725,8 @@
       gl.bindTexture(gl.TEXTURE_2D, this.tgt.psf.tex);
       gl.uniform1i(this.compU.dev, 1);
       gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
-      gl.uniform1i(this.compU.lut, 2);
+      gl.bindTexture(gl.TEXTURE_2D, this.tgt.accumB.tex);
+      gl.uniform1i(this.compU.blur, 2);
       gl.uniform1f(this.compU.amount, amount);
       gl.uniform1f(this.compU.mono, mono ? 1 : 0);
       gl.uniform1f(this.compU.chroma, chroma);
@@ -718,7 +760,6 @@
         this.buildLayers(texW, texH, layers, rho, p.seed, p.grainPx);
         this.sig = sig;
       }
-      if (this.lutLayers !== layers) this.buildLut(layers);
 
       this.composite((p.amount || 0) / 100, Number.isFinite(p.chroma) ? p.chroma : 0.4, mono);
       return true;

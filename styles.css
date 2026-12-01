@@ -459,8 +459,11 @@ body.has-image .empty { display: none; }
 
 .sheet-more {
   width: min(92vw, 440px);
-  max-height: min(62vh, 520px);
+  max-height: min(68vh, 560px);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 24px;
+  scrollbar-width: thin;
 }
 
 .sheet-head {
