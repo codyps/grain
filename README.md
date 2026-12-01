@@ -215,12 +215,12 @@ the luma-134 flat and tone bands:
 
 | Check | Rendered |
 | --- | ---: |
-| Flat std at luma 134 | 8.75 |
+| Flat std at luma 134 | 8.76 |
 | Black band std | 0 |
-| Midtone band std | 8.75 |
-| Light band std | 5.67 |
+| Midtone band std | 8.79 |
+| Light band std | 5.65 |
 | White band std | 0 |
-| Mean shift at flat / mid / light | −0.42 / −0.39 / −0.10 code |
+| Mean shift at flat / mid / light | −0.43 / −0.41 / −0.11 code |
 
 Tier 1 preview at 6 px and 120 effective layers:
 
