@@ -1,4 +1,4 @@
-const CACHE = 'xt4-grain-v14';
+const CACHE = 'xt4-grain-v15';
 const ASSETS = [
   './',
   './index.html',

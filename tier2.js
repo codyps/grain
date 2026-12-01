@@ -489,21 +489,6 @@
       return clamp(bernoulli + w * (poisson - bernoulli), 0, 1);
     }
 
-    addPoint(points, index, x, y, r, g, b, p) {
-      if (index + 6 > points.length) {
-        const bigger = new Float32Array(points.length * 2);
-        bigger.set(points);
-        points = bigger;
-      }
-      points[index++] = x;
-      points[index++] = y;
-      points[index++] = r;
-      points[index++] = g;
-      points[index++] = b;
-      points[index++] = p;
-      return { points, index };
-    }
-
     buildLayers(w, h, layers, rho, seed, grainPx) {
       const gl = this.gl;
       const mono = this.mono;
@@ -561,6 +546,19 @@
 
         let points = new Float32Array(Math.ceil(total * 1.5 + 4096) * 6);
         let index = 0;
+        const pushPoint = (x, y, r, g, b, p) => {
+          if (index + 6 > points.length) {
+            const bigger = new Float32Array(points.length * 2);
+            bigger.set(points);
+            points = bigger;
+          }
+          points[index++] = x;
+          points[index++] = y;
+          points[index++] = r;
+          points[index++] = g;
+          points[index++] = b;
+          points[index++] = p;
+        };
 
         // Per-pixel Bernoulli seeding. This is the direct browser analogue of
         // the Python layer: each pixel is a potential grain centre with
@@ -582,9 +580,7 @@
                 if (mono) {
                   const p = this.pData[pi];
                   if (p > 0 && p < 255 && rng() < sLut[p]) {
-                    const res = this.addPoint(points, index, x + rng(), y + rng(), 1, 1, 1, p / 255);
-                    points = res.points;
-                    index = res.index;
+                    pushPoint(x + rng(), y + rng(), 1, 1, 1, p / 255);
                   }
                 } else {
                   const pR = this.pData[pi];
@@ -599,27 +595,18 @@
                   const sB = sLut[pB];
                   const sCommon = rho * Math.min(sR, sG, sB);
                   if (rng() < sCommon) {
-                    const res = this.addPoint(points, index, x + rng(), y + rng(), 1, 1, 1,
-                      (pR + pG + pB) / 765);
-                    points = res.points;
-                    index = res.index;
+                    pushPoint(x + rng(), y + rng(), 1, 1, 1, (pR + pG + pB) / 765);
                   }
                   if (sCommon < 1) {
                     const inv = 1 / (1 - sCommon);
                     if (rng() < Math.max(0, (sR - sCommon) * inv)) {
-                      const res = this.addPoint(points, index, x + rng(), y + rng(), 1, 0, 0, pR / 255);
-                      points = res.points;
-                      index = res.index;
+                      pushPoint(x + rng(), y + rng(), 1, 0, 0, pR / 255);
                     }
                     if (rng() < Math.max(0, (sG - sCommon) * inv)) {
-                      const res = this.addPoint(points, index, x + rng(), y + rng(), 0, 1, 0, pG / 255);
-                      points = res.points;
-                      index = res.index;
+                      pushPoint(x + rng(), y + rng(), 0, 1, 0, pG / 255);
                     }
                     if (rng() < Math.max(0, (sB - sCommon) * inv)) {
-                      const res = this.addPoint(points, index, x + rng(), y + rng(), 0, 0, 1, pB / 255);
-                      points = res.points;
-                      index = res.index;
+                      pushPoint(x + rng(), y + rng(), 0, 0, 1, pB / 255);
                     }
                   }
                 }
