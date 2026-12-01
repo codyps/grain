@@ -189,8 +189,6 @@
     }
   `;
 
-  const TILE = 4;
-
   function mulberry32(seed) {
     let a = seed >>> 0;
     return function random() {
@@ -221,9 +219,7 @@
       this.error = '';
       this.tgt = null;
       this.pData = null;
-      this.tileMean = null;
-      this.tileW = 0;
-      this.tileH = 0;
+      this.pHist = null;
       this.sig = '';
       this.pSig = '';
       this.imageVersion = 0;
@@ -429,31 +425,12 @@
       gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, this.pData);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-      this.tileW = Math.ceil(w / TILE);
-      this.tileH = Math.ceil(h / TILE);
-      this.tileMean = new Float32Array(this.tileW * this.tileH * 3);
-      for (let ty = 0; ty < this.tileH; ty++) {
-        const y0 = ty * TILE;
-        const y1 = Math.min(h, y0 + TILE);
-        for (let tx = 0; tx < this.tileW; tx++) {
-          const x0 = tx * TILE;
-          const x1 = Math.min(w, x0 + TILE);
-          let sr = 0, sg = 0, sb = 0, n = 0;
-          for (let y = y0; y < y1; y++) {
-            let i = (y * w + x0) * 4;
-            for (let x = x0; x < x1; x++, i += 4) {
-              sr += this.pData[i];
-              sg += this.pData[i + 1];
-              sb += this.pData[i + 2];
-              n++;
-            }
-          }
-          const o = (ty * this.tileW + tx) * 3;
-          const inv = n ? 1 / (n * 255) : 0;
-          this.tileMean[o] = sr * inv;
-          this.tileMean[o + 1] = sg * inv;
-          this.tileMean[o + 2] = sb * inv;
-        }
+      // Per-channel p histogram for sizing the point buffer.
+      this.pHist = new Uint32Array(3 * 256);
+      for (let i = 0; i < this.pData.length; i += 4) {
+        this.pHist[this.pData[i]]++;
+        this.pHist[256 + this.pData[i + 1]]++;
+        this.pHist[512 + this.pData[i + 2]]++;
       }
     }
 
@@ -511,40 +488,26 @@
         const kernel = this.makeKernel(meanPx, rng);
 
         // First pass: estimate the point count for this layer.
+        // Size the point buffer from the p histogram. For colour, use the
+        // largest channel count and the grayscale shared/independent seed
+        // rate; this is close for neutral images and an upper bound for most
+        // coloured ones.
         let total = 0;
-        for (let ty = 0; ty < this.tileH; ty++) {
-          const y0 = ty * TILE;
-          const th = Math.min(TILE, h - y0);
-          for (let tx = 0; tx < this.tileW; tx++) {
-            const tw = Math.min(TILE, w - tx * TILE);
-            const area = tw * th;
-            const o = (ty * this.tileW + tx) * 3;
-            if (mono) {
-              const p = this.tileMean[o];
-              if (p > 0.001 && p < 0.999) {
-                total += area * this.seedProbability(p, kernel.area);
-              }
-            } else {
-              const pR = this.tileMean[o];
-              const pG = this.tileMean[o + 1];
-              const pB = this.tileMean[o + 2];
-              if ((pR < 0.999 || pG < 0.999 || pB < 0.999) &&
-                  (pR > 0.001 || pG > 0.001 || pB > 0.001)) {
-                const sR = this.seedProbability(pR, kernel.area);
-                const sG = this.seedProbability(pG, kernel.area);
-                const sB = this.seedProbability(pB, kernel.area);
-                const sCommon = rho * Math.min(sR, sG, sB);
-                const inv = sCommon < 1 ? 1 / (1 - sCommon) : 0;
-                total += area * (sCommon +
-                  Math.max(0, (sR - sCommon) * inv) +
-                  Math.max(0, (sG - sCommon) * inv) +
-                  Math.max(0, (sB - sCommon) * inv));
-              }
-            }
+        for (let i = 1; i < 255; i++) {
+          const s = this.seedProbability(i / 255, kernel.area);
+          if (mono) {
+            total += this.pHist[i] * s;
+          } else {
+            const sCommon = rho * s;
+            const sInd = sCommon < 1 ? (s - sCommon) / (1 - sCommon) : 0;
+            const perPixel = sCommon + 3 * sInd;
+            const count = Math.max(this.pHist[i],
+              Math.max(this.pHist[256 + i], this.pHist[512 + i]));
+            total += count * perPixel;
           }
         }
 
-        let points = new Float32Array(Math.ceil(total * 1.5 + 4096) * 6);
+        let points = new Float32Array(Math.ceil(total * 1.25 + 4096) * 6);
         let index = 0;
         const pushPoint = (x, y, r, g, b, p) => {
           if (index + 6 > points.length) {
@@ -569,46 +532,39 @@
         for (let i = 1; i < 255; i++) {
           sLut[i] = this.seedProbability(i / 255, kernel.area);
         }
-        for (let ty = 0; ty < this.tileH; ty++) {
-          const y0 = ty * TILE;
-          const th = Math.min(TILE, h - y0);
-          for (let tx = 0; tx < this.tileW; tx++) {
-            const tw = Math.min(TILE, w - tx * TILE);
-            for (let y = y0; y < y0 + th; y++) {
-              let pi = (y * w + tx * TILE) * 4;
-              for (let x = tx * TILE; x < tx * TILE + tw; x++, pi += 4) {
-                if (mono) {
-                  const p = this.pData[pi];
-                  if (p > 0 && p < 255 && rng() < sLut[p]) {
-                    pushPoint(x + rng(), y + rng(), 1, 1, 1, p / 255);
-                  }
-                } else {
-                  const pR = this.pData[pi];
-                  const pG = this.pData[pi + 1];
-                  const pB = this.pData[pi + 2];
-                  if ((pR >= 255 && pG >= 255 && pB >= 255) ||
-                      (pR <= 0 && pG <= 0 && pB <= 0)) {
-                    continue;
-                  }
-                  const sR = sLut[pR];
-                  const sG = sLut[pG];
-                  const sB = sLut[pB];
-                  const sCommon = rho * Math.min(sR, sG, sB);
-                  if (rng() < sCommon) {
-                    pushPoint(x + rng(), y + rng(), 1, 1, 1, (pR + pG + pB) / 765);
-                  }
-                  if (sCommon < 1) {
-                    const inv = 1 / (1 - sCommon);
-                    if (rng() < Math.max(0, (sR - sCommon) * inv)) {
-                      pushPoint(x + rng(), y + rng(), 1, 0, 0, pR / 255);
-                    }
-                    if (rng() < Math.max(0, (sG - sCommon) * inv)) {
-                      pushPoint(x + rng(), y + rng(), 0, 1, 0, pG / 255);
-                    }
-                    if (rng() < Math.max(0, (sB - sCommon) * inv)) {
-                      pushPoint(x + rng(), y + rng(), 0, 0, 1, pB / 255);
-                    }
-                  }
+        for (let y = 0; y < h; y++) {
+          let pi = y * w * 4;
+          for (let x = 0; x < w; x++, pi += 4) {
+            if (mono) {
+              const p = this.pData[pi];
+              if (p > 0 && p < 255 && rng() < sLut[p]) {
+                pushPoint(x + rng(), y + rng(), 1, 1, 1, p / 255);
+              }
+            } else {
+              const pR = this.pData[pi];
+              const pG = this.pData[pi + 1];
+              const pB = this.pData[pi + 2];
+              if ((pR >= 255 && pG >= 255 && pB >= 255) ||
+                  (pR <= 0 && pG <= 0 && pB <= 0)) {
+                continue;
+              }
+              const sR = sLut[pR];
+              const sG = sLut[pG];
+              const sB = sLut[pB];
+              const sCommon = rho * Math.min(sR, sG, sB);
+              if (rng() < sCommon) {
+                pushPoint(x + rng(), y + rng(), 1, 1, 1, (pR + pG + pB) / 765);
+              }
+              if (sCommon < 1) {
+                const inv = 1 / (1 - sCommon);
+                if (rng() < Math.max(0, (sR - sCommon) * inv)) {
+                  pushPoint(x + rng(), y + rng(), 1, 0, 0, pR / 255);
+                }
+                if (rng() < Math.max(0, (sG - sCommon) * inv)) {
+                  pushPoint(x + rng(), y + rng(), 0, 1, 0, pG / 255);
+                }
+                if (rng() < Math.max(0, (sB - sCommon) * inv)) {
+                  pushPoint(x + rng(), y + rng(), 0, 0, 1, pB / 255);
                 }
               }
             }
