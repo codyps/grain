@@ -148,9 +148,9 @@ reconstruction of a specific film stock.
 Tier 2 requires WebGL2 with half-float render targets (iOS Safari 15+). It
 renders the grain field at up to 2048 px and samples it at the working
 resolution. The smallest footprint is 2 field pixels, so on very large
-Originals the grain is coarser than the UI value; use 2048 or 3072 px when you
-need the exact 2 px scale. Tier 2 is slower than Preview and is debounced behind
-a rendering overlay. The full CPU prototype remains in `work/grain-physics/`.
+Originals the grain is coarser than the UI value; use 2048 px when you need the
+exact 2 px scale. Tier 2 is slower than Preview and is debounced behind a
+rendering overlay. The full CPU prototype remains in `work/grain-physics/`.
 
 ## Run locally
 
